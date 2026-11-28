@@ -18,7 +18,8 @@ defaults. Data paths (database, uploads, backups) NEVER go there.
 | `VIEILLES_VERSIONS` | 0 | weekly: old IDE server and Claude Code versions; the newest and any running one are kept |
 | `LOGFLARE_CONTENEUR` | empty | self-hosted Supabase: purge `_analytics.log_events_*` beyond `LOGFLARE_JOURS` |
 | `WAL_SLOT_PLAFOND` | empty | e.g. `1GB`: cap on WAL held by replication slots |
-| `NEXT_DOSSIERS` | empty | Next.js apps: optimized image cache by age, webpack cache weekly; never `fetch-cache` |
+| `NEXT_DOSSIERS` | empty | Next.js apps: optimized image cache by age, webpack cache weekly; never `fetch-cache`; warns when the cache belongs to another account than the app |
+| `NEXT_RACINES` | `/opt /srv /var/www /home` | where to look for nested `.next/cache/cache` copies, which Next never reads; empty turns it off |
 | `ALERTE_CMD` | empty | command receiving the alert message; alerts always go to the system journal too |
 
 Never add to the caches: `.local/share/uv` and `.local/bin` (installed

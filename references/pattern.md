@@ -45,7 +45,7 @@ ROLLBACK build, 2.8 GB) and treating it every night.
 
 | Item | Seen | Treatment |
 |---|---|---|
-| Docker container logs | 1.6 to 12 GB per container | truncate above 100 MB, then `log-opts` at the next Docker restart |
+| Docker container logs | 1.6 to 12 GB per container | truncate above 100 MB; a container created before `log-opts` keeps no limit until it is RECREATED (5.4 GB of Kong log in ten months), so the run names those containers |
 | Local backups never rotated | 13 to 34 GB | rotation INSIDE the backup script, checked separately |
 | Supabase Logflare logs (`_supabase._analytics`) | 4 to 11 GB | no native retention: delete with retention, then `VACUUM FULL` |
 | systemd journal | 2.3 to 2.8 GB | `journalctl --vacuum-size`, and `SystemMaxUse` set once |
@@ -55,6 +55,7 @@ ROLLBACK build, 2.8 GB) and treating it every night.
 | Stale builds, stacked IDE servers | several GB | weekly level, with judgment |
 | Postgres WAL held by a replication slot | up to `max_slot_wal_keep_size` (4 GB in the Supabase image) | lower the cap; NEVER delete `pg_wal` by hand |
 | Next.js caches (optimized images, webpack) | 0.7 to 1.1 GB | images by age, webpack weekly; NEVER `.next/cache/fetch-cache` |
+| Nested Next.js cache copy (`.next/cache/cache/cache/...`) left by a deploy script that runs `cp -r .next/cache new/cache` onto a target that already exists (typically after a refused `cp -al` on files owned by another account) | 12 GB | always removed, searched even outside `NEXT_DOSSIERS`, and raised as an alert: the deploy script is the real fault |
 
 ## Traps already paid
 

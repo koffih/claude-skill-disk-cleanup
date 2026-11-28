@@ -61,6 +61,9 @@ DOCKER_IMAGES_TOUTES=1
 # Applications Next.js : cache d'images purge, cache webpack vide en hebdomadaire.
 # NEXT_DOSSIERS="/opt/app"
 # NEXT_IMAGES_JOURS=14
+# Copies imbriquees .next/cache/cache (jamais lues par Next) cherchees sous ces
+# racines, meme hors de NEXT_DOSSIERS, puis supprimees et signalees. Vide = coupe.
+# NEXT_RACINES="/opt /srv /var/www /home"
 
 # Mode hebdomadaire : vieilles versions de serveurs d'IDE et de Claude Code.
 # VIEILLES_VERSIONS=1

@@ -92,5 +92,17 @@ if [ -f /banc/ancien.sh ]; then
   if diff /tmp/a.txt /tmp/b.txt >/dev/null; then ok "root : essai identique a l'ancien script ($(wc -l < /tmp/b.txt) lignes)"; else ko "root : essai different"; diff /tmp/a.txt /tmp/b.txt; fi
 else echo "(pas d'ancienne version montee : non-regression root sautee)"; fi
 bash /ref/nettoyage-disque.sh complet; grep -q "1 entrees supprimees" /var/log/nettoyage-disque.log && ok "root : passage reel dans /var/log" || ko "root : passage reel"
+# Next.js : copie imbriquee laissee par un deploiement (declaree et non declaree),
+# vrai cache a garder, fichier du cache appartenant a root dans une appli de dev.
+mkdir -p /opt/app/.next/cache/images /opt/app/.next/cache/cache/cache/images /srv/autre/.next/cache/cache/webpack
+echo img > /opt/app/.next/cache/images/img; head -c 3000000 /dev/zero > /opt/app/.next/cache/cache/cache/images/vieux
+echo w > /srv/autre/.next/cache/cache/webpack/x; chown -R dev: /opt/app; chown root: /opt/app/.next/cache/images/img
+echo 'NEXT_DOSSIERS="/opt/app"' > /tmp/conf-next.conf
+NETTOYAGE_CONF=/tmp/conf-next.conf bash /ref/nettoyage-disque.sh complet
+existe /opt/app/.next/cache/images/img
+disparu /opt/app/.next/cache/cache
+disparu /srv/autre/.next/cache/cache
+tail -40 /var/log/nettoyage-disque.log | grep -q "ANOMALIE : cache Next.js imbrique" && ok "copie imbriquee signalee" || ko "copie imbriquee non signalee"
+tail -40 /var/log/nettoyage-disque.log | grep -q "cache d'un autre compte" && ok "cache d'un autre compte annonce" || ko "cache d'un autre compte non annonce"
 echo "=== $echc echec(s)"
 exit $((echc > 0))

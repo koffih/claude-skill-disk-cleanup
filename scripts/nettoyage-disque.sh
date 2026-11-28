@@ -128,6 +128,9 @@ WAL_CONTENEUR=""          # defaut : LOGFLARE_CONTENEUR
 # vide en mode hebdomadaire. JAMAIS .next/cache/fetch-cache (sert les pages).
 NEXT_DOSSIERS=""
 NEXT_IMAGES_JOURS=14
+# Racines ou chercher une copie imbriquee .next/cache/cache (jamais lue par
+# Next, laissee par un deploiement fautif), meme hors de NEXT_DOSSIERS. Vide = coupe.
+NEXT_RACINES="/opt /srv /var/www /home"
 # Mode hebdomadaire : vieilles versions de serveurs d'IDE (~/.cursor-server,
 # ~/.vscode-server) et de Claude Code (~/.local/share/claude/versions). La plus
 # recente (deux pour Claude Code) et toute version en cours d'execution sont gardees.
@@ -242,6 +245,12 @@ elif [ -d /var/lib/docker/containers ]; then
       faire truncate -s 0 "$f"
     fi
   done
+  # Tronquer soigne, recreer guerit : sans plafond, le journal regrossit (Kong
+  # d'une application en production, cree avant daemon.json : 5,4 Go en dix mois, 2026-11-28).
+  if a_docker; then
+    sans_plafond=$(docker inspect -f '{{.Name}} {{index .HostConfig.LogConfig.Config "max-size"}}' $(docker ps -q) 2>/dev/null | awk 'NF==1 || $2=="<no" {gsub("/","",$1); print $1}' | tr '\n' ' ')
+    [ -n "$sans_plafond" ] && echo "  conteneurs sans plafond de journal (a recreer pour appliquer log-opts) : $sans_plafond"
+  fi
 fi
 
 # 2. Journal systemd.
@@ -444,7 +453,29 @@ if [ -n "$WAL_SLOT_PLAFOND" ] && [ -n "$WAL_CONTENEUR" ] && a_docker; then
 fi
 
 # 11. Caches de Next.js. Jamais .next/cache/fetch-cache : il sert les pages en production.
+# 11a. Copie imbriquee .next/cache/cache. Next ne la lit jamais : un deploiement
+#      a fait "cp -r .next/cache <neuf>/cache" sur une cible deja la (souvent
+#      apres un "cp -al" refuse sur des fichiers d'un autre compte), et le cache
+#      s'empile a chaque deploiement (12 Go sur une application en production le 2026-11-28).
+#      Cherchee aussi hors de NEXT_DOSSIERS : personne ne la declare.
+imbriquees=$( { for app in $NEXT_DOSSIERS; do [ -d "$app/.next/cache/cache" ] && echo "$app/.next/cache/cache"; done
+  for r in $NEXT_RACINES; do [ -d "$r" ] && find -H "$r" -maxdepth 7 -name node_modules -prune -o -type d -path '*/.next/cache/cache' -print -prune 2>/dev/null; done
+} | sort -u)
+while IFS= read -r d; do
+  [ -n "$d" ] || continue
+  if [ ! -w "$(dirname "$d")" ]; then root_requis "copie imbriquee $d"; continue; fi
+  echo "  copie imbriquee du cache Next.js $d : $(du -sm "$d" | cut -f1) Mo, supprimee"
+  faire rm -rf "$d"
+  signaler "cache Next.js imbrique dans lui-meme ($d) : corriger le script de deploiement qui le copie"
+done <<< "$imbriquees"
 for app in $NEXT_DOSSIERS; do
+  # 11b. Un cache qui n'appartient pas au compte de l'application (deploiement
+  #      lance en root) fait echouer les liens physiques des deploiements suivants.
+  if [ -d "$app/.next/cache" ]; then
+    proprio=$(stat -c %U "$app")
+    n=$(find "$app/.next/cache" ! -user "$proprio" 2>/dev/null | wc -l)
+    [ "$n" -gt 0 ] && echo "  cache Next.js $app : $n fichier(s) n'appartiennent pas a $proprio, cache d'un autre compte (deploiement lance en root ?)"
+  fi
   d="$app/.next/cache/images"
   if [ -d "$d" ]; then
     avant_mo=$(du -sm "$d" | cut -f1)
