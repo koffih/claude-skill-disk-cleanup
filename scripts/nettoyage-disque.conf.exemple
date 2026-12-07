@@ -52,11 +52,18 @@ ALERTE_CMD=""
 # conteneur sert a un retour arriere ou a un service arrete du compose.
 DOCKER_IMAGES_TOUTES=1
 
-# Supabase auto-heberge : journaux Logflare (aucune retention native).
-# LOGFLARE_CONTENEUR=supabase-db
-# LOGFLARE_JOURS=7
-# Plafond du WAL retenu par le creneau de Logflare (4GB par defaut dans l'image).
-# WAL_SLOT_PLAFOND=1GB
+# Supabase auto-heberge : journaux Logflare (aucune retention native). Detecte
+# seul (auto) : rien a ecrire ici, sauf pour changer la retention ou couper.
+# LOGFLARE_JOURS=7          # un client qui veut garder un mois : 30
+# LOGFLARE_CONTENEUR=non    # couper le module ; ou forcer un nom de conteneur
+# Plafond du WAL retenu par le creneau de Logflare (auto = 1GB si Logflare est trouve).
+# WAL_SLOT_PLAFOND=2GB
+
+# Plafonds permanents poses une fois s'ils manquent (root) :
+# JOURNALD_PERMANENT=""          # ne pas poser SystemMaxUse
+# DOCKER_LOG_OPTS_PERMANENT=0    # ne pas ecrire log-opts dans /etc/docker/daemon.json
+# Lecteurs de journaux redemarres apres une troncature (motif sur l'image) :
+# LECTEURS_JOURNAUX_MOTIF='vector|fluent|promtail'
 
 # Applications Next.js : cache d'images purge, cache webpack vide en hebdomadaire.
 # NEXT_DOSSIERS="/opt/app"

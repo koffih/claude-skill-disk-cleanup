@@ -4,7 +4,7 @@
 #   maintenance/mirror.sh <folder holding nettoyage-disque.sh>            report the gap
 #   maintenance/mirror.sh <folder holding nettoyage-disque.sh> --apply    copy, then test
 #
-# The four files are copied as they are. --apply then runs the sandbox bench in a
+# The five files are copied as they are. --apply then runs the sandbox bench in a
 # throwaway container when Docker is available.
 set -euo pipefail
 
@@ -14,7 +14,7 @@ APPLY="${2:-}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)"
 
 gap=0
-for f in nettoyage-disque.sh installer-sur-serveur.sh nettoyage-disque.conf.exemple banc-essai.sh; do
+for f in nettoyage-disque.sh installer-sur-serveur.sh nettoyage-disque.conf.exemple banc-essai.sh banc-supabase.sh; do
   if cmp -s "$SRC/$f" "$HERE/$f"; then
     echo "same:    $f"
   elif [ "$APPLY" = --apply ]; then

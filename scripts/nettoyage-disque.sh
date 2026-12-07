@@ -109,20 +109,47 @@ ALERTE_CMD=""
 # arrete du compose (image :previous, postgres:15 du compose).
 DOCKER_IMAGES_TOUTES=1
 # Journaux Logflare de Supabase auto-heberge (base _supabase, tables
-# _analytics.log_events_*) : aucune retention native, 4 a 11 Go constates.
-# Vide = module coupe. Sinon le conteneur postgres (ex. supabase-db) ; il faut
-# le role proprietaire des tables (supabase_admin).
-LOGFLARE_CONTENEUR=""
+# _analytics.log_events_*) : aucune retention native, 2,4 a 11 Go constates.
+# auto (defaut) = cherche seul un conteneur d'image supabase/postgres qui porte
+# la base _supabase ; "" ou "non" = module coupe ; sinon le nom du conteneur.
+# Il faut le role proprietaire des tables (supabase_admin).
+LOGFLARE_CONTENEUR=auto
 LOGFLARE_UTILISATEUR=supabase_admin
+# Jours gardes. 7 par defaut ; un client qui veut garder un mois met 30 dans
+# SES reglages (ou installer-sur-serveur.sh --logflare-jours 30).
 LOGFLARE_JOURS=7
 LOGFLARE_TOLERANCE=50000  # lignes au-dela de JOURS+1 tolerees avant alerte
+# Au-dela de ce nombre de lignes a effacer dans une table (premier passage sur
+# des mois de journaux), pas de DELETE : il ecrirait autant de WAL, retenu par
+# le creneau de Logflare. On copie ce qu'on garde, TRUNCATE, on reinsere, dans
+# une seule transaction (2,4 Go -> 202 Mo en quelques secondes sur une application en production, 2026-12-07).
+LOGFLARE_GROS_LOT=200000
 # Plafond du WAL retenu par les creneaux de replication. Le creneau temporaire
 # de Logflare (cainophile_*, publication logflare_pub) n'avance pas quand rien
 # ne change : le WAL s'accumule jusqu'a ce plafond (4GB dans l'image Supabase),
-# puis Postgres coupe et Logflare recree un creneau. Vide = ne rien regler.
-# Ex. "1GB" : reaffirme par ALTER SYSTEM a chaque passage, sans redemarrage.
-WAL_SLOT_PLAFOND=""
+# puis Postgres coupe et Logflare recree un creneau (constate : il le fait seul,
+# en quelques secondes). auto (defaut) = 1GB si Logflare est trouve ; "" = ne
+# rien regler ; sinon la valeur ("2GB"). Reaffirme par ALTER SYSTEM a chaque
+# passage, sans redemarrage, suivi d'un CHECKPOINT si le creneau depasse deja.
+WAL_SLOT_PLAFOND=auto
 WAL_CONTENEUR=""          # defaut : LOGFLARE_CONTENEUR
+# Plafonds PERMANENTS (root seulement), poses une fois s'ils manquent : sans
+# eux, le nettoyage soigne chaque nuit ce qui regrossit chaque jour.
+#  - journal systemd : fichier /etc/systemd/journald.conf.d/nettoyage-disque.conf
+#    (SystemMaxUse) si aucun SystemMaxUse n'est deja fixe. "" = ne rien poser.
+JOURNALD_PERMANENT=500M
+#  - Docker : log-opts json-file (max-size 50m, max-file 3) dans
+#    /etc/docker/daemon.json s'il n'en a pas, valide par dockerd --validate,
+#    copie de l'ancien fichier gardee. Docker n'est JAMAIS redemarre : le plafond
+#    vaut pour les conteneurs recrees ; d'ici la, la troncature de nuit tient.
+DOCKER_LOG_OPTS_PERMANENT=1
+# Lecteurs de journaux qui suivent les conteneurs par l'API Docker (Vector de
+# Supabase, Fluent Bit, Promtail...). Tronquer un journal json-file fige leur
+# flux : sur une application en production le 2026-12-07, plus aucun journal de Kong ni de Storage dans
+# Logflare apres la troncature de nuit, jusqu'au redemarrage de Vector. Apres
+# toute troncature, les conteneurs dont l'IMAGE correspond sont redemarres
+# (eux seuls, jamais l'application). "" = ne rien redemarrer.
+LECTEURS_JOURNAUX_MOTIF='vector|fluent|promtail|logspout|filebeat|grafana/alloy'
 # Applications Next.js (dossiers contenant .next), separes par des espaces.
 # Cache d'images optimisees purge au-dela de NEXT_IMAGES_JOURS ; cache webpack
 # vide en mode hebdomadaire. JAMAIS .next/cache/fetch-cache (sert les pages).
@@ -236,6 +263,7 @@ if [ "$SANS_ROOT" = 1 ]; then
     [ -n "$sans_plafond" ] && echo "    conteneurs sans plafond de journal : $sans_plafond"
   fi
 elif [ -d /var/lib/docker/containers ]; then
+  TRONQUES=0
   for f in /var/lib/docker/containers/*/*-json.log; do
     [ -f "$f" ] || continue
     t=$(stat -c %s "$f")
@@ -243,8 +271,20 @@ elif [ -d /var/lib/docker/containers ]; then
       nom=$(docker inspect -f '{{.Name}}' "$(basename "$(dirname "$f")")" 2>/dev/null || basename "$(dirname "$f")" | cut -c1-12)
       echo "  journal docker ${nom} : $((t/1048576)) Mo, tronque"
       faire truncate -s 0 "$f"
+      TRONQUES=$((TRONQUES + 1))
     fi
   done
+  # Un lecteur qui suit les conteneurs par l'API Docker reste fige sur l'ancien
+  # decalage apres une troncature : on le redemarre, lui seul.
+  if [ "$TRONQUES" -gt 0 ] && [ -n "$LECTEURS_JOURNAUX_MOTIF" ] && a_docker; then
+    while read -r c img; do
+      [ -n "$c" ] || continue
+      printf '%s\n' "$img" | grep -qiE "$LECTEURS_JOURNAUX_MOTIF" || continue
+      if [ "$ESSAI" = 1 ]; then echo "  [essai] docker restart $c (lecteur de journaux, fige par la troncature)" >&3
+      elif docker restart "$c" >/dev/null 2>&1; then echo "  lecteur de journaux $c redemarre (sinon fige par la troncature)"
+      else signaler "lecteur de journaux $c : redemarrage refuse, ses journaux n'arrivent peut-etre plus"; fi
+    done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
+  fi
   # Tronquer soigne, recreer guerit : sans plafond, le journal regrossit (Kong
   # d'une application en production, cree avant daemon.json : 5,4 Go en dix mois, 2026-11-28).
   if a_docker; then
@@ -256,6 +296,53 @@ fi
 # 2. Journal systemd.
 if [ "$SANS_ROOT" = 1 ]; then root_requis "journal systemd"
 else command -v journalctl >/dev/null && faire journalctl --vacuum-size="$JOURNALD_MAX" --vacuum-time="$JOURNALD_JOURS" 2>&1 | tail -1
+fi
+
+# 2bis. Plafonds permanents, poses une fois s'ils manquent (root). Vider chaque
+#       nuit sans plafonner, c'est regarder le disque se remplir chaque jour.
+if [ "$SANS_ROOT" = 0 ] && [ -n "$JOURNALD_PERMANENT" ] && [ -d /run/systemd/system ]; then
+  if ! grep -hsqE '^[[:space:]]*SystemMaxUse=' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf; then
+    if [ "$ESSAI" = 1 ]; then echo "  [essai] plafond permanent du journal systemd : SystemMaxUse=$JOURNALD_PERMANENT" >&3
+    else
+      mkdir -p /etc/systemd/journald.conf.d
+      printf '# Pose par nettoyage-disque le %s\n[Journal]\nSystemMaxUse=%s\n' "$(date -I)" "$JOURNALD_PERMANENT" > /etc/systemd/journald.conf.d/nettoyage-disque.conf
+      systemctl restart systemd-journald 2>/dev/null
+      echo "  plafond permanent du journal systemd pose : SystemMaxUse=$JOURNALD_PERMANENT"
+    fi
+  fi
+fi
+if [ "$SANS_ROOT" = 0 ] && [ "$DOCKER_LOG_OPTS_PERMANENT" = 1 ] && command -v dockerd >/dev/null 2>&1; then
+  dj=/etc/docker/daemon.json
+  if [ ! -s "$dj" ] || ! grep -q '"log-opts"' "$dj"; then
+    neuf=$(mktemp /tmp/nettoyage-daemon.XXXXXX)
+    # Fusion par python3 : les reglages deja la sont gardes. Un pilote de
+    # journaux autre que json-file ou local n'est pas touche (ses options different).
+    if command -v python3 >/dev/null && python3 - "$dj" "$neuf" <<'PY'
+import json, os, sys
+src, dst = sys.argv[1], sys.argv[2]
+d = {}
+if os.path.exists(src) and os.path.getsize(src) > 0:
+    d = json.load(open(src))
+if d.get("log-driver", "json-file") not in ("json-file", "local"):
+    sys.exit(3)
+d.setdefault("log-driver", "json-file")
+d["log-opts"] = {"max-size": "50m", "max-file": "3"}
+json.dump(d, open(dst, "w"), indent=2); open(dst, "a").write("\n")
+PY
+    then
+      if ! dockerd --validate --config-file "$neuf" >/dev/null 2>&1; then
+        echo "  plafond Docker : daemon.json propose refuse par dockerd --validate, rien change"
+      elif [ "$ESSAI" = 1 ]; then echo "  [essai] plafond permanent des journaux Docker (log-opts 50m x 3) dans $dj" >&3
+      else
+        [ -f "$dj" ] && cp -p "$dj" "$dj.avant-nettoyage-disque"
+        mkdir -p /etc/docker; install -m 644 "$neuf" "$dj"
+        echo "  plafond permanent des journaux Docker pose dans $dj (vaut pour les conteneurs recrees ; Docker non redemarre)"
+      fi
+    else
+      echo "  plafond Docker : daemon.json illisible, autre pilote de journaux ou python3 absent, rien change"
+    fi
+    rm -f "$neuf"
+  fi
 fi
 
 # 3. Journaux PM2.
@@ -401,17 +488,45 @@ if [ "$MODE" = complet ] || [ "$(usage)" -ge "$SEUIL_URGENCE" ]; then
 fi
 
 # 9. Logflare : purge en base, verification du RESULTAT.
-#    Pour un PREMIER nettoyage d'une table de plusieurs Go, ne pas passer par ici :
-#    un DELETE de millions de lignes produit autant de WAL, retenu par le creneau
-#    de Logflare. Copier ce qu'on garde, TRUNCATE, reinserer (voir le patron).
+#    Detection : LOGFLARE_CONTENEUR=auto cherche un conteneur d'image
+#    supabase/postgres dont la base _supabase porte le schema _analytics.
+detecter_logflare() {
+  local c img
+  a_docker || return 1
+  while read -r c img; do
+    case "$img" in *supabase/postgres*) ;; *) continue ;; esac
+    docker exec "$c" psql -U "$LOGFLARE_UTILISATEUR" -d _supabase -tAc "select 1 from pg_namespace where nspname='_analytics'" </dev/null 2>/dev/null | grep -q 1 \
+      && { echo "$c"; return 0; }
+  done < <(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null)
+  return 1
+}
+case "$LOGFLARE_CONTENEUR" in
+  auto) LOGFLARE_CONTENEUR=$(detecter_logflare) || LOGFLARE_CONTENEUR=""
+        [ -n "$LOGFLARE_CONTENEUR" ] && echo "  logflare : base _supabase trouvee dans $LOGFLARE_CONTENEUR (retention $LOGFLARE_JOURS j)" ;;
+  non) LOGFLARE_CONTENEUR="" ;;
+esac
+case "$WAL_SLOT_PLAFOND" in auto) WAL_SLOT_PLAFOND=""; [ -n "$LOGFLARE_CONTENEUR" ] && WAL_SLOT_PLAFOND=1GB ;; esac
+case "$LOGFLARE_JOURS" in ''|*[!0-9]*|0) signaler "LOGFLARE_JOURS invalide ($LOGFLARE_JOURS) : Logflare laisse intact"; LOGFLARE_CONTENEUR="" ;; esac
 lf_sql() { docker exec "$LOGFLARE_CONTENEUR" psql -U "$LOGFLARE_UTILISATEUR" -d _supabase -v ON_ERROR_STOP=1 -tAq "$@" </dev/null 2>&1; }
 if [ -n "$LOGFLARE_CONTENEUR" ] && a_docker; then
+  limite="now() - interval '$LOGFLARE_JOURS days'"
   for t in $(lf_sql -c "select tablename from pg_tables where schemaname='_analytics' and tablename like 'log_events_%'"); do
+    a_effacer=$(lf_sql -c "select count(*) from _analytics.$t where \"timestamp\" < $limite")
+    case "$a_effacer" in ''|*[!0-9]*) echo "  logflare $t : comptage impossible ($a_effacer)"; continue ;; esac
+    [ "$a_effacer" -gt 0 ] || continue
+    gros=0; [ "$a_effacer" -gt "$LOGFLARE_GROS_LOT" ] && gros=1
     if [ "$ESSAI" = 1 ]; then
-      n=$(lf_sql -c "select count(*) from _analytics.$t where \"timestamp\" < now() - interval '$LOGFLARE_JOURS days'")
-      echo "  [essai] logflare $t : $n lignes a supprimer"; continue
+      echo "  [essai] logflare $t : $a_effacer lignes a supprimer$([ $gros = 1 ] && echo ' (copie, TRUNCATE, reinsertion)')" >&3; continue
     fi
-    n=$(lf_sql -c "set lock_timeout='60s'" -c "with d as (delete from _analytics.$t where \"timestamp\" < now() - interval '$LOGFLARE_JOURS days' returning 1) select count(*) from d" | tail -1)
+    if [ "$gros" = 1 ]; then
+      # Une seule transaction : en cas d'erreur, rien n'est perdu (ROLLBACK).
+      avant_mo=$(lf_sql -c "select pg_total_relation_size('_analytics.$t')/1048576")
+      garde=$(lf_sql -c "begin; set local lock_timeout='60s'; lock table _analytics.$t in access exclusive mode; create temp table nd_garde as select * from _analytics.$t where \"timestamp\" >= $limite; truncate _analytics.$t; insert into _analytics.$t select * from nd_garde; commit; select count(*) from nd_garde;" | tail -1)
+      case "$garde" in ''|*[!0-9]*) signaler "logflare $t : copie et TRUNCATE echoues, table laissee intacte ($garde)"; continue ;; esac
+      echo "  logflare $t : $a_effacer lignes supprimees par copie et TRUNCATE, $garde gardees, ${avant_mo} -> $(lf_sql -c "select pg_total_relation_size('_analytics.$t')/1048576") Mo"
+      continue
+    fi
+    n=$(lf_sql -c "set lock_timeout='60s'" -c "with d as (delete from _analytics.$t where \"timestamp\" < $limite returning 1) select count(*) from d" | tail -1)
     if [ "$HEBDO" = 1 ]; then
       lf_sql -c "set lock_timeout='60s'" -c "vacuum (full, analyze) _analytics.$t" >/dev/null || echo "  vacuum full echoue : $t"
     else
@@ -428,27 +543,36 @@ if [ -n "$LOGFLARE_CONTENEUR" ] && a_docker; then
   done
   taille=$(lf_sql -c "select pg_database_size('_supabase')/1048576")
   echo "  logflare : base _supabase ${taille} Mo, ${vieux} lignes au-dela de $((LOGFLARE_JOURS + 1)) j"
-  [ "$vieux" -gt "$LOGFLARE_TOLERANCE" ] && signaler "${vieux} lignes Logflare au-dela de $((LOGFLARE_JOURS + 1)) jours : la purge ne fait pas son travail"
+  [ "$ESSAI" = 1 ] || { [ "$vieux" -gt "$LOGFLARE_TOLERANCE" ] && signaler "${vieux} lignes Logflare au-dela de $((LOGFLARE_JOURS + 1)) jours : la purge ne fait pas son travail"; }
 fi
 
 # 10. Plafond du WAL retenu par les creneaux de replication. Ne JAMAIS effacer pg_wal a la main.
 WAL_CONTENEUR="${WAL_CONTENEUR:-$LOGFLARE_CONTENEUR}"
 if [ -n "$WAL_SLOT_PLAFOND" ] && [ -n "$WAL_CONTENEUR" ] && a_docker; then
   wal_sql() { docker exec "$WAL_CONTENEUR" psql -U "$LOGFLARE_UTILISATEUR" -d postgres -tAq -c "$1" </dev/null 2>/dev/null; }
+  wal_retenu() { wal_sql "select coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)),0)::bigint/1048576 from pg_replication_slots where restart_lsn is not null"; }
   actuel=$(wal_sql "show max_slot_wal_keep_size")
   if [ "$actuel" != "$WAL_SLOT_PLAFOND" ]; then
-    if [ "$ESSAI" = 1 ]; then echo "  [essai] max_slot_wal_keep_size $actuel -> $WAL_SLOT_PLAFOND"
+    if [ "$ESSAI" = 1 ]; then echo "  [essai] max_slot_wal_keep_size $actuel -> $WAL_SLOT_PLAFOND" >&3
     else
       wal_sql "alter system set max_slot_wal_keep_size = '$WAL_SLOT_PLAFOND'" >/dev/null && wal_sql "select pg_reload_conf()" >/dev/null \
         && echo "  max_slot_wal_keep_size : $actuel -> $WAL_SLOT_PLAFOND"
     fi
   fi
-  retenu=$(wal_sql "select coalesce(max(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)),0)::bigint/1048576 from pg_replication_slots")
+  retenu=$(wal_retenu)
   plafond_mo=$(wal_sql "select setting::bigint from pg_settings where name='max_slot_wal_keep_size'")
+  # Le plafond ne s'applique qu'au point de controle suivant : on le provoque
+  # quand un creneau depasse deja, au lieu d'attendre (et d'alerter pour rien).
+  case "$retenu$plafond_mo" in *[!0-9]*|'') ;; *)
+    if [ "$plafond_mo" -gt 0 ] && [ "$retenu" -gt "$plafond_mo" ]; then
+      if [ "$ESSAI" = 1 ]; then echo "  [essai] checkpoint : un creneau retient ${retenu} Mo, au-dela du plafond" >&3
+      else wal_sql "checkpoint" >/dev/null; sleep 5; echo "  checkpoint provoque : un creneau retenait ${retenu} Mo"; retenu=$(wal_retenu); fi
+    fi ;;
+  esac
   echo "  WAL retenu par les creneaux : ${retenu:-?} Mo (plafond ${plafond_mo:-?} Mo)"
   case "$retenu$plafond_mo" in *[!0-9]*|'') ;; *)
-    [ "$plafond_mo" -gt 0 ] && [ "$retenu" -gt $((plafond_mo + plafond_mo / 2)) ] \
-      && signaler "un creneau de replication retient ${retenu} Mo de WAL, au-dela du plafond de ${plafond_mo} Mo" ;;
+    [ "$ESSAI" = 1 ] || { [ "$plafond_mo" -gt 0 ] && [ "$retenu" -gt $((plafond_mo + plafond_mo / 2)) ] \
+      && signaler "un creneau de replication retient ${retenu} Mo de WAL, au-dela du plafond de ${plafond_mo} Mo"; } ;;
   esac
 fi
 

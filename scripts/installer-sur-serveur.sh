@@ -17,21 +17,38 @@
 # balise, remplace a chaque relance) au lieu des minuteries systemd. Le script
 # se met en mode sans root tout seul.
 # Choisir --heure AVANT les gros traitements de nuit (sauvegarde, imports).
+#
+#   --logflare-jours N   jours de journaux Logflare (Supabase) gardes sur ce
+#                        serveur, ecrit dans ses reglages (7 par defaut ; un
+#                        client qui veut un mois : 30). Relancer l'installeur
+#                        avec une autre valeur la change.
 set -euo pipefail
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOSSIER=/opt/ops/nettoyage-disque
 HEURE=04:30
 HEBDO=1
 UTILISATEUR=0
+LOGFLARE_JOURS_OPT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dossier) DOSSIER="$2"; shift 2 ;;
     --heure)   HEURE="$2"; shift 2 ;;
     --sans-hebdo) HEBDO=0; shift ;;
     --utilisateur) UTILISATEUR=1; shift ;;
+    --logflare-jours) LOGFLARE_JOURS_OPT="$2"; shift 2 ;;
     *) echo "argument inconnu : $1" >&2; exit 2 ;;
   esac
 done
+
+case "$LOGFLARE_JOURS_OPT" in ''|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) echo "ARRET : --logflare-jours N (jours de journaux Logflare gardes, 1 a 999)" >&2; exit 2 ;; esac
+# Retention Logflare propre a ce serveur (un client peut vouloir 30 jours) :
+# ecrite dans SES reglages, jamais dans le script.
+regler_retention() { # $1 = fichier de reglages
+  [ -n "$LOGFLARE_JOURS_OPT" ] || return 0
+  if grep -qE '^[[:space:]]*LOGFLARE_JOURS=' "$1"; then sed -i -E "s/^[[:space:]]*LOGFLARE_JOURS=.*/LOGFLARE_JOURS=$LOGFLARE_JOURS_OPT/" "$1"
+  else printf '\n# Journaux Logflare gardes (installer-sur-serveur.sh --logflare-jours)\nLOGFLARE_JOURS=%s\n' "$LOGFLARE_JOURS_OPT" >> "$1"; fi
+  echo "retention Logflare : $LOGFLARE_JOURS_OPT jours"
+}
 
 if [ "$UTILISATEUR" = 1 ]; then
   [ "$(id -u)" != 0 ] || { echo "ARRET : --utilisateur se lance avec le compte vise, pas en root" >&2; exit 1; }
@@ -47,6 +64,7 @@ if [ "$UTILISATEUR" = 1 ]; then
       "$SOURCE/nettoyage-disque.conf.exemple" > "$DOSSIER/nettoyage-disque.conf"
     chmod 644 "$DOSSIER/nettoyage-disque.conf"
   fi
+  regler_retention "$DOSSIER/nettoyage-disque.conf"
   L="NETTOYAGE_CONF=$DOSSIER/nettoyage-disque.conf nice -n 15 ionice -c 3 $DOSSIER/nettoyage-disque.sh"
   {
     echo "# nettoyage-disque debut (installer-sur-serveur.sh --utilisateur, ne pas editer a la main)"
@@ -76,6 +94,7 @@ fi
 mkdir -p "$DOSSIER/systemd"
 install -o root -g root -m 755 "$SOURCE/nettoyage-disque.sh" "$DOSSIER/nettoyage-disque.sh"
 [ -f "$DOSSIER/nettoyage-disque.conf" ] || install -o root -g root -m 644 "$SOURCE/nettoyage-disque.conf.exemple" "$DOSSIER/nettoyage-disque.conf"
+regler_retention "$DOSSIER/nettoyage-disque.conf"
 
 unite() { # nom description mode calendrier
   cat > "$DOSSIER/systemd/$1.service" <<U

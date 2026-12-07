@@ -108,6 +108,18 @@ ROLLBACK build, 2.8 GB) and treating it every night.
   `*.lock`, service private folders and socket folders.
 - Running a checker outside its schedule has effects: it sends real alerts and
   rewrites its remembered state.
+- Truncating a container json log freezes every reader that follows it
+  through the Docker API: Supabase Vector stopped shipping Kong and Storage
+  logs to Logflare for hours after a nightly truncation. Restart the readers
+  (and only them) after any truncation.
+- A cap on replication-slot WAL is applied at the next checkpoint only: the
+  pass right after lowering it alerts for nothing unless it forces one.
+  Logflare recreates its slot within seconds once Postgres cuts it.
+- Cleaning every night without a permanent cap means watching the disk refill
+  every day: journald `SystemMaxUse` and Docker `log-opts` are laid once, never
+  over an admin's own setting, and Docker is never restarted to apply them.
+- Retention is a per-server decision (a client may want 30 days of logs):
+  it lives in that server's settings, never in the script.
 - A non-root account is not a server without cleanup: 6 GB of caches and old
   tool versions. No-root mode and crontab install exist for that.
 - Without root, a setting pointing at `/var/log` makes the pass write into the

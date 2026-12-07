@@ -31,6 +31,7 @@ and is checked separately. Never add such a path to the settings.
 - `scripts/nettoyage-disque.conf.exemple`: every setting, commented.
 - `scripts/installer-sur-serveur.sh`: installs and verifies on a server.
 - `scripts/banc-essai.sh`: sandbox bench, run in a throwaway container only.
+- `scripts/banc-supabase.sh`: bench of the Supabase module and permanent caps, in Docker-in-Docker.
 - `references/pattern.md`: why each rule exists, and the traps already paid.
 - `references/settings.md`: the settings that matter most, in English.
 
@@ -68,17 +69,26 @@ and is checked separately. Never add such a path to the settings.
      log size limit. Journal and witness go to `~/.local/state/nettoyage-disque/`.
      Never use the docker group to write on the host instead: the missing
      root is a deliberate boundary.
-   On a self-hosted Supabase stack, enable `LOGFLARE_CONTENEUR` and
-   `WAL_SLOT_PLAFOND`; for a Next.js app, `NEXT_DOSSIERS`. They are off by
-   default. For a FIRST cleanup of a Logflare table of several GB, follow
-   `references/pattern.md` (copy, truncate, reinsert) before enabling the purge.
+   Self-hosted Supabase needs nothing: Logflare is found by itself, its logs
+   are kept 7 days, the WAL its slot holds is capped at 1GB, and the first
+   pass on months of logs goes through copy, TRUNCATE, reinsert by itself.
+   Retention is per server: `--logflare-jours 30` on the installer for a
+   client who wants a month (written in that server's settings). For a
+   Next.js app, set `NEXT_DOSSIERS`.
+   As root, the script also lays the PERMANENT caps once, if missing: journald
+   `SystemMaxUse` and Docker `log-opts` (merged into `daemon.json`, validated,
+   Docker never restarted: they apply to recreated containers, the nightly
+   truncation holds until then). After any truncation it restarts the log
+   readers (Supabase Vector...), which otherwise freeze and stop shipping logs.
 6. **Check the RESULT, not the run.** Read the journal: each action leaves a
    line, the percentage before and after, and the MB freed. A pass that
    writes "termine" with no action line is suspect. Check what had to
    SURVIVE too: the `garde (processus vivant)` lines, the health of the
    services, and that data did not change size.
 7. **Wire the witness to a monitor**: alert when the witness file is older
-   than 26 hours or when `apres=` stays at or above 90.
+   than 26 hours or when `apres=` stays at or above 90. A cleanup nobody
+   watches stops one day without anyone knowing: this step is part of the
+   install, not an option.
 8. **Treat the cause** of what filled the disk, and write it down.
 
 ## Status
@@ -114,3 +124,13 @@ docker run --rm -v "$PWD/scripts":/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh
 
 Exit code 0 means every check passed (27 checks: what must go, what must
 survive, crontab, journal fallback, root non-regression).
+
+The Supabase and permanent-cap modules have their own bench, in a throwaway
+Docker-in-Docker (the host Docker is never touched):
+
+```bash
+scripts/banc-supabase.sh   # 37 checks: detection, dry run, off switch, 30 then
+                           # 7 days, copy+TRUNCATE, WAL cap and checkpoint,
+                           # log reader restart (and only it), daemon.json
+                           # write, merge and leave-alone, journald once
+```
