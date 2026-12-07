@@ -129,3 +129,45 @@ ROLLBACK build, 2.8 GB) and treating it every night.
 - `env -i` also wipes the settings path: a dry run started with `env -i` and
   `NETTOYAGE_CONF` placed before it runs with the defaults, including
   `docker image prune -a`. Always read the Docker line of a dry run first.
+
+## A production disk the cleanup could not see (2026-12)
+
+A production server sat at 92 to 93 percent for two days. The hourly pass ran,
+freed nothing, and sent the same alert thirty times. The space was not junk
+the cleanup missed. It was work that did not belong on a production server.
+- **Remote IDE servers** (Windsurf, Devin, Warp, Cursor, Codeium): 5.7 GB in
+  three home folders. The cleanup only removed OLD versions, and the current
+  one reinstalls at every connection. Where only a terminal may enter,
+  `IDE_DISTANTS_INTERDITS=1` removes them when idle and leaves an immutable
+  empty file in their place, so they cannot come back.
+- **Colleagues' clones** of the repositories: 7.5 GB. That is data, so the
+  script never removes it. The inventory lists each clone with its size and
+  says whether it is clean and pushed, or holds work to save first. One clone
+  held 30 modified files and 2 unpushed commits.
+- **npm caches of accounts nobody listed**: 2.2 GB. `UTILISATEURS_CACHES`
+  defaults to `auto` now (root and every human account).
+- **Old published releases**, preview builds and deploy archives: 4.7 GB.
+  The script keeps whatever a link points to (`current` is the live site,
+  `previous` is the rollback), anything a process uses, and the
+  `RELEASES_GARDER` newest. Read the web server's routing before trusting
+  `current`.
+- **An old production** that still ran on its own port with no traffic, plus
+  a PM2 worker stopped after 454 restarts. These are only reported (stopped or
+  looping PM2 processes): stopping a service is the owner's decision.
+- **Dated build copies** (`.next-<date>`, `.next-dev-preview`): 1.6 GB.
+  They are counted, and removed weekly only with `NEXT_COPIES_JOURS` set.
+- **Claude Code plugin versions**: one folder per update, never removed
+  (3.9 GB on another server). Weekly, `VIEILLES_VERSIONS=1` keeps the
+  manifest version, any in use, and anything under 7 days old.
+
+The lesson behind all of them: an alert that says "0 MB freed" is useless. The
+script now runs the inventory (`nettoyage-disque.sh inventaire`, read only)
+when the disk stays above `SEUIL_ALERTE`, puts the top items in the alert,
+and repeats an identical alert only after 24 hours unless the disk gets worse.
+
+Earlier on the same server, the self-hosted Supabase Logflare wrote about
+2 GB of logs a week, mostly Cloudflare's. Nobody read them, so the stack runs
+without `analytics` and `vector`: both moved to a compose profile, and the
+Studio's `depends_on: analytics` was removed. That is a decision for the
+owner, not something the script does. Once it is made, the script still
+purges the old `_analytics` tables and caps the slot WAL.

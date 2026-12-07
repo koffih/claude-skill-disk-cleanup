@@ -8,14 +8,20 @@ defaults. Data paths (database, uploads, backups) NEVER go there.
 | `SEUIL_URGENCE` | 88 | percent: below it, the hourly check does nothing |
 | `SEUIL_ALERTE` | 90 | percent: still above after cleaning means an alert |
 | `JOURNAL`, `TEMOIN` | `/var/log/...`, `/var/lib/...` (root); `~/.local/state/nettoyage-disque/` (no root) | journal and witness; without root an unwritable path falls back to the account folder |
-| `UTILISATEURS_CACHES` | the account running the script | accounts whose caches and tool logs are cleaned; without root only the running account |
+| `UTILISATEURS_CACHES` | `auto` | accounts whose caches and tool logs are cleaned. `auto` = root and every human account (UID >= 1000, home under /home) as root, the running account otherwise; a list only narrows it |
 | `CACHES_UTILISATEUR` | uv, pip, deno, typescript, go-build, npx, bun | per-account caches; any entry a live process uses is spared |
 | `DOCKER_IMAGES_TOUTES` | 1 | 1 = every unused image older than `DOCKER_IMAGES_AGE`; 0 = dangling only. Use 0 when tagged rollback images exist |
 | `DOCKER_LOG_MAX_MO` | 100 | container json logs above this are truncated (root only) |
 | `PURGES_SUPPLEMENTAIRES` | empty | `"glob|days"` or `"glob|days|name"`, files only |
 | `JOURNAUX_A_PLAFONNER` | empty | `"glob|MB"`: append-only logs cut back to their last 512 KB, same inode |
 | `DOSSIERS_HEBDO` | empty | `"folder|days"`, weekly only |
-| `VIEILLES_VERSIONS` | 0 | weekly: old IDE server and Claude Code versions; the newest and any running one are kept |
+| `VIEILLES_VERSIONS` | 0 | weekly: old IDE server versions (Cursor, VS Code, Windsurf, Devin), Claude Code versions and Claude Code plugin versions; the newest (the manifest one for plugins), any running one and plugin versions under 7 days are kept |
+| `IDE_DISTANTS_INTERDITS` | 0 | 1 on a server where only a terminal may enter: idle remote IDE servers (`IDE_DISTANTS`) removed every night, replaced by an immutable empty file (chmod 000, chattr +i) that blocks reinstall; lift with `chattr -i` then `rm` |
+| `RELEASES_DOSSIERS` | `auto` | link-based deploys (`releases/<v>` with a `current` link next to it), found under `NEXT_RACINES`; keeps link targets, releases in use and the `RELEASES_GARDER` (3) newest; empty turns it off |
+| `NEXT_COPIES_JOURS` | empty | weekly: dated build copies `.next-*` in `NEXT_DOSSIERS` older than N days removed (unless in use); empty = only counted by the inventory |
+| `PM2_LOGS_MUETS_JOURS` | 30 | PM2 log files silent that long and opened by no process (a process that is gone) are removed |
+| `INVENTAIRE_HEURES`, `INVENTAIRE_SEUIL_MO` | 24, 100 | disk still above `SEUIL_ALERTE` after cleaning: inventory of what fills it (IDE servers, clones with unpushed work, other accounts' caches, releases, build copies, stopped PM2 processes, Docker) joined to the alert at most once per period; items under the size are not cited |
+| `ALERTE_REPETER_HEURES` | 24 | an identical alert (numbers aside) is sent again only after this, unless the disk got worse |
 | `LOGFLARE_CONTENEUR` | `auto` | self-hosted Supabase: found by itself (container of image `supabase/postgres` holding `_supabase._analytics`); `non` turns it off; or a container name |
 | `LOGFLARE_JOURS` | 7 | days of Logflare logs kept. Per server: a client who wants a month sets 30 (`installer-sur-serveur.sh --logflare-jours 30`) |
 | `LOGFLARE_GROS_LOT` | 200000 | above this many rows to delete in one table, copy what is kept, TRUNCATE, reinsert in one transaction instead of a DELETE that writes as much WAL |

@@ -10,8 +10,10 @@ JOURNAL=/var/log/nettoyage-disque.log
 # d'outils (JOURNAUX_UTILISATEUR). Voir les defauts en haut du script, et
 # surtout la liste des FAUX caches a ne jamais y ajouter. Une entree dont un
 # processus vivant se sert est epargnee d'office (serveurs MCP lances par npx
-# ou uvx) : rien a regler pour cela.
-UTILISATEURS_CACHES="root dev"
+# ou uvx) : rien a regler pour cela. Defaut "auto" : root et chaque compte
+# humain de /home (les caches des collegues comptent aussi). Une liste ne sert
+# qu'a restreindre.
+# UTILISATEURS_CACHES="root dev"
 
 # Bases de test jetables (laisser vide si aucune). Le suffixe numerique doit etre le pid du lanceur.
 BASES_TEST_CONTENEUR=""
@@ -74,3 +76,29 @@ DOCKER_IMAGES_TOUTES=1
 
 # Mode hebdomadaire : vieilles versions de serveurs d'IDE et de Claude Code.
 # VIEILLES_VERSIONS=1
+
+# Serveur de production ou seul un terminal doit entrer : serveurs d'IDE a
+# distance (Cursor, VS Code, Windsurf, Devin, Warp, Codeium...) retires chaque
+# nuit s'ils ne servent pas, et bloques par un fichier vide immuable.
+# Lever un verrou : chattr -i <fichier> puis rm.
+# IDE_DISTANTS_INTERDITS=1
+
+# Versions publiees (releases/<version> + lien current) : auto les trouve sous
+# NEXT_RACINES. Gardees : celles que vise un lien, celles qu'un processus utilise,
+# et les N plus recentes. Vide = coupe.
+# RELEASES_DOSSIERS=auto
+# RELEASES_GARDER=3
+
+# Copies datees d'un build Next (.next-<date>) retirees en hebdomadaire au-dela
+# de N jours. Vide (defaut) : seulement chiffrees par l'inventaire.
+# NEXT_COPIES_JOURS=14
+
+# Journaux pm2 muets depuis N jours et ouverts par aucun processus.
+# PM2_LOGS_MUETS_JOURS=30
+
+# Disque encore plein apres nettoyage : l'inventaire de ce qui le remplit est
+# joint a l'alerte une fois par INVENTAIRE_HEURES ; une alerte identique n'est
+# renvoyee qu'apres ALERTE_REPETER_HEURES, sauf si le disque s'aggrave.
+# INVENTAIRE_HEURES=24
+# INVENTAIRE_SEUIL_MO=100
+# ALERTE_REPETER_HEURES=24

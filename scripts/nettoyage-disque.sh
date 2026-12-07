@@ -59,7 +59,10 @@ JOURNALD_JOURS=14d
 PM2_LOG_MAX_MO=200
 PM2_LOG_DIRS="/root/.pm2/logs /home/*/.pm2/logs"
 DOCKER_IMAGES_AGE=168h    # images inutilisees depuis 7 jours
-UTILISATEURS_CACHES="$MOI" # comptes dont on vide les caches ci-dessous (root : defaut root)
+# Comptes dont on vide les caches ci-dessous. "auto" : en root, root et chaque compte
+# humain (UID >= 1000, dossier sous /home) ; sans root, ce compte. Une liste figee
+# rate les collegues (2,2 Go de caches npm de trois comptes non nommes, 2026-12).
+UTILISATEURS_CACHES=auto
 # Caches par compte : ils se reconstruisent au besoin. Chaque entree dont un
 # processus vivant se sert est EPARGNEE (serveurs MCP lances par npx ou uvx :
 # ils s'executent depuis _npx et depuis .cache/uv).
@@ -162,6 +165,39 @@ NEXT_RACINES="/opt /srv /var/www /home"
 # ~/.vscode-server) et de Claude Code (~/.local/share/claude/versions). La plus
 # recente (deux pour Claude Code) et toute version en cours d'execution sont gardees.
 VIEILLES_VERSIONS=0
+# Serveurs d'IDE a distance. Le nettoyage n'en retire que les vieilles versions :
+# celle en cours se reinstalle a chaque connexion (constate en 2026-12 : 5,7 Go de
+# Windsurf, Devin, Warp et Cursor sur une production, intacts nuit apres nuit).
+# IDE_DISTANTS_INTERDITS=1, sur un serveur ou seul un terminal doit entrer : chaque
+# nuit, ceux qu'aucun processus n'utilise sont retires entiers, et un fichier vide
+# immuable (chmod 000, chattr +i) prend la place des dossiers *-server et .warp,
+# ce qui empeche l'IDE de se reinstaller. Pour lever un verrou : chattr -i, puis rm.
+IDE_DISTANTS_INTERDITS=0
+IDE_DISTANTS=".cursor-server .vscode-server .vscode-server-insiders .windsurf-server .devin-server .trae-server .kiro-server .positron-server .zed_server .warp .codeium .cursor .windsurf"
+# Versions publiees par liens (releases/<version> et un lien current a cote). "auto" :
+# tout <racine>/*/releases et <racine>/*/*/releases sous NEXT_RACINES qu'un lien du
+# dossier parent vise. Gardees : ce que vise un lien (current, previous), ce qu'un
+# processus utilise, et les RELEASES_GARDER plus recentes. Vide = coupe.
+RELEASES_DOSSIERS=auto
+RELEASES_GARDER=3
+# Copies datees d'un build Next (.next-<date>, .next-dev-preview) dans NEXT_DOSSIERS,
+# retirees en hebdomadaire au-dela de NEXT_COPIES_JOURS jours. Vide (defaut) :
+# seulement chiffrees par l'inventaire, car une copie gardee a la main peut etre
+# un retour arriere voulu.
+NEXT_COPIES_JOURS=""
+# Journaux pm2 muets depuis tant de jours et ouverts par aucun processus : ceux
+# d'un processus disparu (apercu arrete, ancienne instance de cluster).
+PM2_LOGS_MUETS_JOURS=30
+# Inventaire : quand le disque reste au-dessus de SEUIL_ALERTE apres nettoyage, le
+# passage chiffre ce qu'il ne touche pas (serveurs d'IDE, copies de depots, caches
+# d'autres comptes, versions publiees, builds dates, pm2 arretes, Docker) et le met
+# dans l'alerte. Une fois par INVENTAIRE_HEURES. A la main : "nettoyage-disque.sh inventaire".
+INVENTAIRE_HEURES=24
+INVENTAIRE_SEUIL_MO=100   # poste plus petit : pas cite
+# Une meme alerte n'est renvoyee qu'apres ALERTE_REPETER_HEURES, sauf si le disque
+# s'aggrave : une alerte repetee toutes les heures finit ignoree (constate en 2026-12,
+# trente alertes identiques en deux jours).
+ALERTE_REPETER_HEURES=24
 
 
 CONF="${NETTOYAGE_CONF:-$ICI/nettoyage-disque.conf}"
@@ -180,8 +216,15 @@ fi
 HEBDO=0
 ESSAI=0
 if [ "$MODE" = essai ]; then ESSAI=1; MODE="${2:-complet}"; fi
+# inventaire : lecture seule, dit ce qui remplit le disque et pourquoi le nettoyage n'y touche pas.
+[ "$MODE" = inventaire ] && ESSAI=1
 case "$MODE" in hebdo|hebdomadaire) HEBDO=1; MODE=complet ;; esac
-case "$MODE" in complet|urgence) ;; *) echo "mode inconnu : $MODE" >&2; exit 2 ;; esac
+case "$MODE" in complet|urgence|inventaire) ;; *) echo "mode inconnu : $MODE" >&2; exit 2 ;; esac
+if [ "$UTILISATEURS_CACHES" = auto ]; then
+  if [ "$SANS_ROOT" = 1 ]; then UTILISATEURS_CACHES="$MOI"
+  else UTILISATEURS_CACHES="root $(getent passwd | awk -F: '$3>=1000 && $3<65534 && $6 ~ /^\/home\// {printf "%s ", $1}')"; fi
+fi
+case "$RELEASES_GARDER" in ''|*[!0-9]*|0) RELEASES_GARDER=3 ;; esac
 PROBLEMES=""
 signaler() { PROBLEMES="${PROBLEMES}- $*"$'\n'; echo "  ANOMALIE : $*"; }
 
@@ -250,6 +293,102 @@ vider_cache() { # $1 = dossier
   if [ "$ESSAI" = 1 ]; then echo "  [essai] $1 : $ote entrees a supprimer, $garde gardees" >&3
   else echo "    $ote entrees supprimees, $garde gardees"; fi
 }
+
+mo() { timeout "${2:-60}" du -sm "$1" 2>/dev/null | cut -f1; }
+# Dossiers personnels vises : en root, celui de root et ceux de /home ; sans root, le sien.
+homes() {
+  if [ "$SANS_ROOT" = 1 ]; then echo "$HOME"; return; fi
+  getent passwd root | cut -d: -f6
+  for h in /home/*; do [ -d "$h" ] && [ ! -L "$h" ] && echo "$h"; done
+}
+# Un fichier ouvert par un processus (journal d'une appli vivante, meme muette).
+ouvert() { find /proc/[0-9]*/fd -maxdepth 1 -lname "$1" 2>/dev/null | grep -q .; }
+# Dossiers releases/ d'un deploiement par liens : un lien du dossier parent vise dedans.
+liste_releases() {
+  local cands r l p rr
+  [ -n "$RELEASES_DOSSIERS" ] || return
+  if [ "$RELEASES_DOSSIERS" = auto ]; then
+    cands=$(for p in $NEXT_RACINES; do [ -d "$p" ] && find "$p" -maxdepth 3 -type d -name releases -not -path '*/node_modules/*' 2>/dev/null; done)
+  else cands="$RELEASES_DOSSIERS"; fi
+  for r in $cands; do
+    [ -d "$r" ] && [ ! -L "$r" ] || continue
+    p=$(dirname "$r"); rr=$(readlink -f "$r")
+    for l in "$p"/*; do
+      [ -L "$l" ] || continue
+      case "$(readlink -f "$l")/" in "$rr"/?*) echo "$r"; break ;; esac
+    done
+  done
+}
+
+# Inventaire : ce qui occupe le disque et que le nettoyage laisse, avec la raison.
+# Ne retire rien. Nee de la panne qui l'a fait ecrire (2026-12) : un disque a 92 %
+# pendant deux jours, une alerte par heure disant "0 Mo liberes", et la place
+# prise par des serveurs d'IDE, des copies de depots de collegues, des versions
+# publiees et une ancienne production que personne ne servait plus.
+inventaire() {
+  local h d t u m n r o s
+  prendre_cliche
+  echo "  ---- inventaire (lecture seule) : ce qui occupe le disque"
+  if [ "$SANS_ROOT" = 1 ]; then r="$HOME"; else r=/; fi
+  echo "  plus gros dossiers sous $r :"
+  timeout 180 du -xm --max-depth=2 "$r" 2>/dev/null | sort -rn | sed 1d | head -12 | awk '{printf "    %7d Mo  %s\n", $1, $2}'
+  for h in $(homes); do
+    for d in $IDE_DISTANTS; do
+      [ -d "$h/$d" ] && [ ! -L "$h/$d" ] || continue
+      t=$(mo "$h/$d"); [ "${t:-0}" -ge 1 ] || continue
+      if utilise "$h/$d"; then u="en service"; else u="au repos"; fi
+      echo "    serveur d'IDE $h/$d : ${t} Mo, $u, se reinstalle a chaque connexion$([ "$IDE_DISTANTS_INTERDITS" = 1 ] || echo ' (IDE_DISTANTS_INTERDITS=1 pour le retirer et le bloquer)')"
+    done
+    o=$(stat -c %U "$h" 2>/dev/null)
+    case " $UTILISATEURS_CACHES " in *" $o "*) ;; *)
+      for d in .npm .cache .bun/install/cache; do
+        [ -d "$h/$d" ] && [ ! -L "$h/$d" ] || continue
+        t=$(mo "$h/$d"); [ "${t:-0}" -ge "$INVENTAIRE_SEUIL_MO" ] || continue
+        echo "    cache de $o hors UTILISATEURS_CACHES : $h/$d, ${t} Mo"
+      done ;;
+    esac
+    command -v git >/dev/null || continue
+    find "$h" -maxdepth 3 -name .git -type d -not -path '*/node_modules/*' 2>/dev/null | while read -r d; do
+      d=${d%/.git}; t=$(mo "$d" 30); [ "${t:-0}" -ge "$INVENTAIRE_SEUIL_MO" ] || continue
+      m=$(timeout 30 git -c safe.directory='*' -C "$d" status --porcelain 2>/dev/null | wc -l)
+      n=$(timeout 30 git -c safe.directory='*' -C "$d" log --branches --not --remotes --oneline 2>/dev/null | wc -l)
+      if [ "$m" = 0 ] && [ "$n" = 0 ]; then u="propre et poussee, se reclone"
+      else u="$m fichier(s) modifie(s), $n commit(s) non pousse(s) : a sauver avant tout retrait"; fi
+      echo "    copie de depot $d : ${t} Mo, $u"
+    done
+  done
+  for r in $(liste_releases); do
+    n=$(find "$r" -mindepth 1 -maxdepth 1 -type d | wc -l)
+    echo "    versions publiees $r : $n versions, $(mo "$r") Mo (RELEASES_GARDER=$RELEASES_GARDER, plus celles visees par un lien)"
+  done
+  for r in $NEXT_RACINES; do [ -d "$r" ] && find "$r" -maxdepth 4 -type d -name '.next-*' -not -path '*/node_modules/*' 2>/dev/null; done |
+  while read -r d; do
+    t=$(mo "$d"); [ "${t:-0}" -ge 1 ] || continue
+    echo "    copie de build $d : ${t} Mo$(utilise "$d" && echo ', en service')$([ -n "$NEXT_COPIES_JOURS" ] || echo ' (NEXT_COPIES_JOURS pour la retirer)')"
+  done
+  if command -v pm2 >/dev/null && command -v python3 >/dev/null; then
+    for d in /root/.pm2 /home/*/.pm2 /srv/*/.pm2; do
+      [ -S "$d/rpc.sock" ] || continue      # sans demon vivant, pm2 en demarrerait un
+      [ "$SANS_ROOT" = 1 ] && [ "$d" != "$HOME/.pm2" ] && continue
+      PM2_HOME="$d" timeout 20 pm2 jlist 2>/dev/null | python3 -c '
+import json, sys
+t = sys.stdin.read(); i = t.find("[")
+try: l = json.loads(t[i:]) if i >= 0 else []
+except Exception: l = []
+for p in l:
+    e = p.get("pm2_env", {}); s = e.get("status"); r = e.get("restart_time", 0)
+    if s != "online" or r >= 50:
+        print("    pm2 %s : %s %s, %s redemarrages (arrete ou en boucle : a retirer s il ne sert plus)" % (sys.argv[1], p.get("name"), s, r))
+' "$d"
+    done
+  fi
+  if a_docker; then
+    echo "  Docker (les images en service ne partent jamais) :"
+    docker system df 2>/dev/null | sed 's/^/    /'
+  fi
+  echo "  ---- fin de l'inventaire"
+}
+if [ "$MODE" = inventaire ]; then inventaire; exit 0; fi
 
 # 1. Journaux des conteneurs Docker. json-file n'a aucune limite par defaut :
 #    un seul conteneur bavard remplit le disque (un pooler : 12 Go). Et un
@@ -350,6 +489,13 @@ for d in $PM2_LOG_DIRS; do
   for f in "$d"/*.log; do
     [ -f "$f" ] && [ -w "$f" ] && [ "$(stat -c %s "$f")" -gt $((PM2_LOG_MAX_MO*1024*1024)) ] && { echo "  journal pm2 $f tronque"; faire truncate -s 0 "$f"; }
   done
+  # Muet depuis longtemps et ouvert par personne : le journal d'un processus disparu.
+  # Un processus vivant et silencieux garde son journal ouvert : il est epargne.
+  [ -n "$PM2_LOGS_MUETS_JOURS" ] && [ -d "$d" ] || continue
+  find "$d" -maxdepth 1 -type f -name '*.log' -mtime +"$PM2_LOGS_MUETS_JOURS" 2>/dev/null | while read -r f; do
+    ouvert "$f" && continue
+    echo "  journal pm2 muet depuis ${PM2_LOGS_MUETS_JOURS} j, supprime : $f"; faire rm -f -- "$f"
+  done
 done
 
 if [ "$MODE" = complet ] || [ "$(usage)" -ge "$SEUIL_URGENCE" ]; then
@@ -371,14 +517,14 @@ if [ "$MODE" = complet ] || [ "$(usage)" -ge "$SEUIL_URGENCE" ]; then
   for u in $UTILISATEURS_CACHES; do
     if [ "$SANS_ROOT" = 1 ] && [ "$u" != "$MOI" ]; then root_requis "caches du compte $u"; continue; fi
     h=$(getent passwd "$u" | cut -d: -f6); [ -n "$h" ] && [ -d "$h" ] || continue
-    if command -v npm >/dev/null; then
-      if [ "$u" = "$MOI" ]; then faire env HOME="$h" npm cache clean --force >/dev/null 2>&1
-      else faire sudo -u "$u" env HOME="$h" npm cache clean --force >/dev/null 2>&1; fi
-    elif [ "$SANS_ROOT" = 1 ] && [ -d "$h/.npm/_cacache" ] && [ ! -L "$h/.npm/_cacache" ]; then
-      # npm hors du PATH (cron, nvm, session non interactive) : son cache est vide
-      # comme les autres, entree par entree, ce que fait npm cache clean.
+    if [ "$u" = "$MOI" ] && command -v npm >/dev/null; then
+      faire env HOME="$h" npm cache clean --force >/dev/null 2>&1
+    elif [ -d "$h/.npm/_cacache" ] && [ ! -L "$h/.npm/_cacache" ]; then
+      # npm hors du PATH (cron, nvm, session non interactive) ou cache d'un autre
+      # compte (sudo absent ou interdit) : vide entree par entree, ce que fait
+      # npm cache clean, en epargnant ce qu'un processus vivant utilise.
       t=$(du -sm "$h/.npm/_cacache" 2>/dev/null | cut -f1)
-      echo "  cache $u:.npm/_cacache : ${t:-?} Mo (npm hors du PATH)"
+      echo "  cache $u:.npm/_cacache : ${t:-?} Mo"
       vider_cache "$h/.npm/_cacache"
     fi
     for rel in $CACHES_UTILISATEUR; do
@@ -612,6 +758,17 @@ for app in $NEXT_DOSSIERS; do
     echo "  cache webpack Next.js $app : $(du -sm "$d" | cut -f1) Mo, vide (build suivant plus lent)"
     faire rm -rf "$d"
   fi
+  # 11c. Copies datees du build (.next-<date>, .next-dev-preview), hebdomadaire et
+  #      seulement si NEXT_COPIES_JOURS est pose. Une copie qu'un processus sert reste.
+  if [ "$HEBDO" = 1 ] && [ -n "$NEXT_COPIES_JOURS" ]; then
+    prendre_cliche
+    for d in "$app"/.next-*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      [ -n "$(find "$d" -maxdepth 0 -mtime +"$NEXT_COPIES_JOURS" 2>/dev/null)" ] || continue
+      utilise "$d" && { echo "  copie de build $d en service : gardee"; continue; }
+      echo "  copie de build retiree : $d ($(mo "$d") Mo)"; faire rm -rf -- "$d"
+    done
+  fi
 done
 
 # 12. Vieilles versions d'outils (hebdomadaire seulement). Une version dont un
@@ -621,7 +778,8 @@ if [ "$HEBDO" = 1 ] && [ "$VIEILLES_VERSIONS" = 1 ]; then
   for u in $UTILISATEURS_CACHES; do
     [ "$SANS_ROOT" = 1 ] && [ "$u" != "$MOI" ] && continue
     h=$(getent passwd "$u" | cut -d: -f6); [ -n "$h" ] && [ -d "$h" ] || continue
-    for d in "$h/.cursor-server/bin/linux-x64" "$h/.vscode-server/bin" "$h/.vscode-server/cli/servers"; do
+    for d in "$h/.cursor-server/bin/linux-x64" "$h/.vscode-server/bin" "$h/.vscode-server/cli/servers" \
+             "$h/.windsurf-server/bin" "$h/.devin-server/bin"; do
       [ -d "$d" ] || continue
       pgrep -u "$u" -f "$(dirname "$d")" >/dev/null 2>&1 && continue
       for v in $(ls -1t "$d" | tail -n +2); do
@@ -636,20 +794,100 @@ if [ "$HEBDO" = 1 ] && [ "$VIEILLES_VERSIONS" = 1 ]; then
         echo "  vieille version de Claude Code supprimee : $u $v"; faire rm -rf "${d:?}/$v"
       done
     fi
+    # Plugins de Claude Code : chaque mise a jour ajoute un dossier complet sans
+    # retirer le precedent (six versions, 3,9 Go, sur une production en 2026-10).
+    # Gardees : la version du manifeste, toute version qu'un processus utilise, et
+    # celles de moins de 7 jours (une session ouverte avant la mise a jour appelle
+    # encore ses hooks). Un plugin absent du manifeste n'est pas traite.
+    c="$h/.claude/plugins/cache"
+    if [ -d "$c" ]; then
+      prendre_cliche
+      inst=$(grep -ho '"installPath": *"[^"]*"' "$h/.claude/plugins/installed_plugins.json" 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/')
+      for pdir in "$c"/*/*; do
+        [ -d "$pdir" ] && [ ! -L "$pdir" ] || continue
+        printf '%s\n' "$inst" | grep -qF "$pdir/" || continue
+        for v in "$pdir"/*; do
+          [ -d "$v" ] && [ ! -L "$v" ] || continue
+          printf '%s\n' "$inst" | grep -qxF "$v" && continue
+          utilise "$v" && continue
+          [ -n "$(find "$v" -maxdepth 0 -mtime +7 2>/dev/null)" ] || continue
+          echo "  vieille version de plugin supprimee : $v ($(mo "$v") Mo)"; faire rm -rf -- "$v"
+        done
+      done
+    fi
   done
 fi
+
+# 13. Serveurs d'IDE a distance, sur un serveur ou ils sont interdits
+#     (IDE_DISTANTS_INTERDITS=1). Retires entiers s'ils ne servent pas a cet
+#     instant, puis bloques par un fichier vide immuable a leur place.
+if [ "$IDE_DISTANTS_INTERDITS" = 1 ]; then
+  prendre_cliche
+  for h in $(homes); do
+    for d in $IDE_DISTANTS; do
+      p="$h/$d"; retire=0
+      if [ -d "$p" ] && [ ! -L "$p" ]; then
+        if utilise "$p"; then echo "  serveur d'IDE $p en service : garde cette nuit"; continue; fi
+        echo "  serveur d'IDE retire : $p ($(mo "$p") Mo)"; faire rm -rf -- "$p"; retire=1
+      fi
+      case "$d" in *-server|*_server|.warp) ;; *) continue ;; esac
+      { [ -e "$p" ] || [ -L "$p" ]; } && [ "$retire" = 0 ] && continue
+      if [ "$ESSAI" = 1 ]; then echo "  [essai] verrou $p" >&3; continue; fi
+      touch "$p" && chmod 000 "$p" || continue
+      if [ "$SANS_ROOT" = 0 ] && chattr +i "$p" 2>/dev/null; then echo "  verrou pose : $p"
+      else echo "  verrou pose sans attribut immuable (chattr impossible ici) : $p"; fi
+    done
+  done
+fi
+
+# 14. Versions publiees d'un deploiement par liens. Jamais celle que vise un lien
+#     (current, previous : la version en ligne et le retour arriere), jamais une
+#     qu'un processus utilise, et les RELEASES_GARDER plus recentes.
+for r in $(liste_releases); do
+  prendre_cliche
+  gardees=$(for l in "$(dirname "$r")"/*; do [ -L "$l" ] && readlink -f "$l"; done)
+  n=0
+  for v in $(ls -1t "$r"); do
+    d="$r/$v"; [ -d "$d" ] && [ ! -L "$d" ] || continue
+    n=$((n + 1)); [ "$n" -le "$RELEASES_GARDER" ] && continue
+    printf '%s\n' "$gardees" | grep -qxF "$(readlink -f "$d")" && continue
+    utilise "$d" && continue
+    echo "  version publiee retiree : $d ($(mo "$d") Mo)"; faire rm -rf -- "$d"
+  done
+done
 
 APRES=$(usage)
 GAGNE_MO=$(( ( $(libre_ko) - AVANT_KO ) / 1024 ))
 echo "  fin : disque ${AVANT}% -> ${APRES}% libre=$(libre) (${GAGNE_MO} Mo liberes)"
-[ "$ESSAI" = 1 ] && exit 0
+if [ "$ESSAI" = 1 ]; then inventaire; exit 0; fi
 # Temoin : un controleur verifie la DATE et le RESULTAT, pas seulement que le service a tourne.
 printf '%s mode=%s avant=%s apres=%s liberes_mo=%s\n' "$(date -Is)" "$MODE" "$AVANT" "$APRES" "$GAGNE_MO" > "$TEMOIN"
-[ "$APRES" -ge "$SEUIL_ALERTE" ] && PROBLEMES="- disque encore a ${APRES}% apres nettoyage ($MODE)"$'\n'"$PROBLEMES"
+ETATD=$(dirname "$TEMOIN")
+if [ "$APRES" -ge "$SEUIL_ALERTE" ]; then
+  # Le disque reste plein : dire ou est la place, pas seulement que rien n'a ete libere.
+  f="$ETATD/inventaire-le"
+  if [ ! -f "$f" ] || [ -n "$(find "$f" -mmin +$((INVENTAIRE_HEURES * 60)) 2>/dev/null)" ]; then
+    inv=$(inventaire); printf '%s\n' "$inv"; touch "$f"
+    resume=$(printf '%s\n' "$inv" | grep -E "serveur d'IDE|copie de depot|cache de |versions publiees|copie de build|pm2 " | sort -t: -k2 -rn | head -8)
+    PROBLEMES="${PROBLEMES}- ce qui remplit le disque, hors de portee du nettoyage :"$'\n'"${resume:-    (voir l inventaire du journal)}"$'\n'
+  fi
+  PROBLEMES="- disque encore a ${APRES}% apres nettoyage ($MODE)"$'\n'"$PROBLEMES"
+fi
 if [ -n "$PROBLEMES" ]; then
   msg="$(hostname) : nettoyage du disque ($MODE)"$'\n'"$PROBLEMES""Voir $JOURNAL"
   echo "  ALERTE : $msg"
-  logger -t nettoyage-disque -p user.warning "$msg" 2>/dev/null
-  [ -n "$ALERTE_CMD" ] && $ALERTE_CMD "$msg"
+  # Meme alerte (chiffres mis a part) deja envoyee recemment, disque pas pire : on se tait.
+  #    La cle ne retient que les constats, pas le detail de l'inventaire (joint une fois par jour).
+  cle=$(printf '%s\n' "$PROBLEMES" | grep '^- ' | grep -v 'hors de portee du nettoyage' | tr -d '0-9' | md5sum | cut -c1-12)
+  f="$ETATD/derniere-alerte"; q_le=0; q_pct=0; q_cle=""
+  [ -f "$f" ] && read -r q_le q_pct q_cle < "$f"
+  maintenant=$(date +%s)
+  if [ "$q_cle" = "$cle" ] && [ $((maintenant - ${q_le:-0})) -lt $((ALERTE_REPETER_HEURES * 3600)) ] && [ "$APRES" -le "${q_pct:-0}" ]; then
+    echo "  alerte identique deja envoyee le $(date -d "@$q_le" -Is 2>/dev/null) : pas de nouvel envoi avant ${ALERTE_REPETER_HEURES} h, sauf aggravation"
+  else
+    printf '%s %s %s\n' "$maintenant" "$APRES" "$cle" > "$f"
+    logger -t nettoyage-disque -p user.warning "$msg" 2>/dev/null
+    [ -n "$ALERTE_CMD" ] && $ALERTE_CMD "$msg"
+  fi
 fi
 exit 0

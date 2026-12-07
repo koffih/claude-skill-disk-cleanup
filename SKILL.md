@@ -27,7 +27,8 @@ and is checked separately. Never add such a path to the settings.
 - `scripts/nettoyage-disque.sh`: the cleaner. Modes `complet` (nightly),
   `urgence` (hourly, does nothing below `SEUIL_URGENCE`), `hebdomadaire`
   (weekly, adds what needs judgment), `essai` and `essai hebdomadaire`
-  (dry run: lists everything, deletes nothing).
+  (dry run: lists everything, deletes nothing, then prints the inventory),
+  `inventaire` (read only: what fills the disk and why the cleanup leaves it).
 - `scripts/nettoyage-disque.conf.exemple`: every setting, commented.
 - `scripts/installer-sur-serveur.sh`: installs and verifies on a server.
 - `scripts/banc-essai.sh`: sandbox bench, run in a throwaway container only.
@@ -37,8 +38,10 @@ and is checked separately. Never add such a path to the settings.
 
 ## Install on a server
 
-1. **Measure before cutting.** `df -h /`, then `du -xh --max-depth=1` as
-   root. Go down to the big items. Delete nothing at this stage.
+1. **Measure before cutting.** `df -h /`, then `./nettoyage-disque.sh inventaire`
+   as root: biggest folders, remote IDE servers, repository clones (with
+   unpushed work), other accounts' caches, published releases, dated build
+   copies, stopped PM2 processes, Docker. Delete nothing at this stage.
 2. **Name every big item**: data, installed software, or junk? See the fake
    caches in `references/pattern.md`. A huge container log is a SYMPTOM:
    read what it repeats (`docker logs --tail 2000 <c> | sort | uniq -c | sort -rn | head`)
@@ -74,7 +77,12 @@ and is checked separately. Never add such a path to the settings.
    pass on months of logs goes through copy, TRUNCATE, reinsert by itself.
    Retention is per server: `--logflare-jours 30` on the installer for a
    client who wants a month (written in that server's settings). For a
-   Next.js app, set `NEXT_DOSSIERS`.
+   Next.js app, set `NEXT_DOSSIERS`. Caches are cleaned for every human
+   account by default, and old releases of a link-based deploy (`releases/`
+   plus a `current` link) beyond the 3 newest go, never what a link points to.
+   On a production server where only a terminal may enter, set
+   `IDE_DISTANTS_INTERDITS=1`: remote IDE servers are removed when idle and
+   blocked from coming back.
    As root, the script also lays the PERMANENT caps once, if missing: journald
    `SystemMaxUse` and Docker `log-opts` (merged into `daemon.json`, validated,
    Docker never restarted: they apply to recreated containers, the nightly
@@ -90,6 +98,23 @@ and is checked separately. Never add such a path to the settings.
    watches stops one day without anyone knowing: this step is part of the
    install, not an option.
 8. **Treat the cause** of what filled the disk, and write it down.
+
+## When the disk stays full
+
+A pass that frees 0 MB night after night is not a cleanup problem: the space
+is held by something the script must not touch on its own. When the disk is
+still above `SEUIL_ALERTE` after a pass, the script runs the inventory, puts
+the top items in the alert (once a day), and stops repeating an identical
+alert for 24 hours unless the disk gets worse. Read the inventory, then ask
+the owner, one item at a time:
+- remote IDE servers on production: `IDE_DISTANTS_INTERDITS=1`;
+- clones of colleagues: removable only if clean and pushed, or once their
+  work is saved (`git bundle`, `git diff`), and with the owner's yes;
+- an old service still running with no traffic: check the web server routing,
+  then stop it with the owner's yes (`pm2 delete` and `pm2 save`);
+- self-hosted Supabase logs nobody reads: the owner may turn off `analytics`
+  and `vector` (compose profile, and remove Studio's `depends_on`).
+See `references/pattern.md`, "A production disk the cleanup could not see".
 
 ## Status
 
@@ -122,14 +147,17 @@ docker run --rm -v "$PWD/scripts":/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh
 # root mode announces exactly the same actions as before
 ```
 
-Exit code 0 means every check passed (27 checks: what must go, what must
-survive, crontab, journal fallback, root non-regression).
+Exit code 0 means every check passed (68 checks: what must go, what must
+survive, crontab, journal fallback, root non-regression, and a production
+case: inventory, idle IDE server removed and locked, IDE in use kept,
+colleague cache cleaned and clone kept, releases kept by link, by use and by
+age, PM2 logs, plugin versions, build copies, one alert for two passes).
 
 The Supabase and permanent-cap modules have their own bench, in a throwaway
 Docker-in-Docker (the host Docker is never touched):
 
 ```bash
-scripts/banc-supabase.sh   # 37 checks: detection, dry run, off switch, 30 then
+scripts/banc-supabase.sh   # 34 checks: detection, dry run, off switch, 30 then
                            # 7 days, copy+TRUNCATE, WAL cap and checkpoint,
                            # log reader restart (and only it), daemon.json
                            # write, merge and leave-alone, journald once
