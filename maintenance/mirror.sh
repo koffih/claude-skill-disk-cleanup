@@ -29,7 +29,7 @@ done
 if [ "$APPLY" = --apply ]; then
   for f in "$HERE"/*.sh; do bash -n "$f"; done
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    docker run --rm -v "$HERE":/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh | tail -1
+    docker run --rm --cap-add SYS_PTRACE -v "$HERE":/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh | tail -1
   else
     echo "docker unavailable: run the bench by hand before pushing"
   fi

@@ -31,6 +31,7 @@ defaults. Data paths (database, uploads, backups) NEVER go there.
 | `LECTEURS_JOURNAUX_MOTIF` | `vector\|fluent\|promtail\|logspout\|filebeat\|grafana/alloy` | image pattern of log readers restarted after a container log truncation (they freeze otherwise); only them, never the app |
 | `NEXT_DOSSIERS` | empty | Next.js apps: optimized image cache by age, webpack cache weekly; never `fetch-cache`; warns when the cache belongs to another account than the app |
 | `NEXT_RACINES` | `/opt /srv /var/www /home` | where to look for nested `.next/cache/cache` copies, which Next never reads; empty turns it off |
+| `COPIES_DEPOTS` | `1` | weekly: removes an abandoned copy of a git repo (a folder without `.git` that mirrors a repo of the machine: `essai-*`, a session's scratch copy, a hand-made backup) only when EVERY file is already in that repo's history (any version), files the repo ignores and `COPIES_REGENERABLES` aside, nothing changed for `COPIES_JOURS` (7) days, no process inside, and no nginx, apache, caddy, systemd, cron, pm2, Docker mount or symlink naming it. A copy holding one unknown file is kept and named with that file. `0` = only listed by the inventory. Also: `COPIES_MIN_MO` (100), `COPIES_FICHIERS_MAX` (50000), `COPIES_RACINES` (empty = home folders and `/opt`), `COPIES_MARQUEURS`, `COPIES_REGENERABLES` |
 | `ALERTE_CMD` | empty | command receiving the alert message; alerts always go to the system journal too |
 
 Never add to the caches: `.local/share/uv` and `.local/bin` (installed

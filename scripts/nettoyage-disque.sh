@@ -188,6 +188,22 @@ NEXT_COPIES_JOURS=""
 # Journaux pm2 muets depuis tant de jours et ouverts par aucun processus : ceux
 # d'un processus disparu (apercu arrete, ancienne instance de cluster).
 PM2_LOGS_MUETS_JOURS=30
+# Copies abandonnees d'un depot : un dossier SANS git (essai-*, copie de travail
+# d'une session, sauvegarde a la main) qui reprend un depot git de la machine.
+# Retire en hebdomadaire seulement si CHAQUE fichier est deja dans l'historique
+# de ce depot (meme une ancienne version), hors fichiers que le depot ignore et
+# hors COPIES_REGENERABLES ; rien de modifie depuis COPIES_JOURS ; aucun processus
+# dedans ; aucune configuration qui le nomme (nginx, apache, caddy, systemd, cron,
+# pm2, montages Docker, liens). Une copie qui porte un seul fichier introuvable
+# est gardee et citee avec ce fichier. Constate en 2026-12 : dix copies d'essai
+# de 1,1 Go laissees par des sessions de test, 11 Go qu'aucun cache ne couvrait.
+COPIES_DEPOTS=1           # 0 = seulement citees par l'inventaire
+COPIES_JOURS=7
+COPIES_MIN_MO=100
+COPIES_FICHIERS_MAX=50000 # au-dela, verification trop longue : gardee
+COPIES_RACINES=""         # vide = dossiers personnels et /opt
+COPIES_MARQUEURS="package.json pyproject.toml requirements.txt go.mod Cargo.toml composer.json Gemfile pom.xml"
+COPIES_REGENERABLES="node_modules .next .nuxt .turbo .svelte-kit graphify-out __pycache__ .pytest_cache .mypy_cache .venv venv"
 # Inventaire : quand le disque reste au-dessus de SEUIL_ALERTE apres nettoyage, le
 # passage chiffre ce qu'il ne touche pas (serveurs d'IDE, copies de depots, caches
 # d'autres comptes, versions publiees, builds dates, pm2 arretes, Docker) et le met
@@ -320,6 +336,88 @@ liste_releases() {
   done
 }
 
+# Copies abandonnees d'un depot. Une ligne par copie examinee :
+#   statut|copie|depot de reference|Mo|fichiers introuvables|exemples
+# statut : jetable, unique, recente, occupee, nommee, trop-grosse, illisible.
+copies_depots() {
+  local racines depots d r best s n t m f tmp prune known premier liste
+  command -v git >/dev/null || return
+  prendre_cliche
+  racines="$COPIES_RACINES"; [ -n "$racines" ] || racines="$(homes) /opt"
+  tmp=$(mktemp -d /tmp/nettoyage-copies.XXXXXX) || return
+  prune=""; for n in $COPIES_REGENERABLES .git .cache; do prune="$prune -name $n -o"; done; prune="${prune% -o}"
+  # Depots git de la machine (racines de travail, worktrees compris).
+  depots=$(for r in $racines; do [ -d "$r" ] && find "$r" -maxdepth 5 \( -name node_modules -o -name .cache \) -prune -o -name .git -print 2>/dev/null; done | sed 's|/\.git$||' | sort -u)
+  [ -n "$depots" ] || { rm -rf "$tmp"; return; }
+  # Root prive de CAP_SYS_PTRACE (conteneur, durcissement) ne lit pas le dossier
+  # courant des processus des autres comptes : le cliche dirait "personne dedans"
+  # a tort. Constate au banc le 2026-12-08. Alors on ne conclut rien.
+  if [ "$SANS_ROOT" = 0 ]; then
+    for f in /proc/[0-9]*; do
+      grep -q '^State:.*Z' "$f/status" 2>/dev/null && continue
+      if ! readlink "$f/cwd" >/dev/null 2>&1 && [ -d "$f" ]; then
+        echo "aveugle|dossier courant du processus ${f#/proc/} illisible : processus invisibles, aucune copie retiree||0|0|"
+        rm -rf "$tmp"; return
+      fi
+    done
+  fi
+  # Ce que nomme une configuration : un dossier servi ou lance n'est jamais une copie oubliee.
+  { cat /etc/nginx/sites-enabled/* /etc/nginx/conf.d/* /etc/apache2/sites-enabled/* /etc/caddy/* /etc/systemd/system/*.service /etc/crontab /etc/cron.d/* 2>/dev/null
+    cat /var/spool/cron/crontabs/* 2>/dev/null; for h in $(homes); do cat "$h"/.pm2/dump.pm2 "$h"/.config/systemd/user/*.service 2>/dev/null; done
+    a_docker && docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' $(docker ps -aq) 2>/dev/null
+    for r in $racines $NEXT_RACINES; do [ -d "$r" ] && find "$r" -maxdepth 3 -type l -exec readlink -f {} \; 2>/dev/null; done
+  } > "$tmp/nommes" 2>/dev/null
+  premier=""
+  for r in $racines; do
+    [ -d "$r" ] || continue
+    for m in $COPIES_MARQUEURS; do find "$r" -mindepth 2 -maxdepth 4 \( $prune \) -prune -o -type f -name "$m" -print 2>/dev/null; done
+  done | xargs -r -d '\n' -n1 dirname | sort -u > "$tmp/cands"
+  while IFS= read -r d; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    case "$d" in */.*) continue ;; esac   # caches et outils (.npm/_npx, .local/share...) : pas des copies de travail
+    case "$d/" in "$premier"/*) [ -n "$premier" ] && continue ;; esac
+    [ -e "$d/.git" ] && continue
+    git -c safe.directory='*' -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1 && continue
+    find "$d" -mindepth 2 -maxdepth 5 -name node_modules -prune -o -name .git -print -quit 2>/dev/null | grep -q . && continue
+    premier="$d"
+    t=$(mo "$d" 120); [ "${t:-0}" -ge "$COPIES_MIN_MO" ] || continue
+    # Depot de reference : le plus de noms communs au premier niveau (60 % au moins).
+    best=""; s=0
+    for r in $depots; do
+      case "$r/" in "$d"/*) continue ;; esac
+      n=0; m=0
+      for f in "$d"/* "$d"/.[!.]*; do
+        [ -e "$f" ] || continue; f=${f##*/}
+        case " $COPIES_REGENERABLES .git " in *" $f "*) continue ;; esac
+        m=$((m + 1)); [ -e "$r/$f" ] && n=$((n + 1))
+      done
+      [ "$m" -gt 0 ] && [ $((n * 100 / m)) -ge 60 ] && [ $((n * 100 / m)) -gt "$s" ] && { s=$((n * 100 / m)); best="$r"; }
+    done
+    [ -n "$best" ] || continue
+    if utilise "$d"; then echo "occupee|$d|$best|$t|0|"; continue; fi
+    if grep -qaF -e "$d" "$tmp/nommes" 2>/dev/null; then echo "nommee|$d|$best|$t|0|"; continue; fi
+    if find "$d" \( $prune \) -prune -o -type f -mtime -"$COPIES_JOURS" -print -quit 2>/dev/null | grep -q .; then echo "recente|$d|$best|$t|0|"; continue; fi
+    (cd "$d" && find . \( $prune \) -prune -o -type f -print 2>/dev/null) | sed 's|^\./||' > "$tmp/fichiers"
+    n=$(wc -l < "$tmp/fichiers")
+    [ "$n" -le "$COPIES_FICHIERS_MAX" ] || { echo "trop-grosse|$d|$best|$t|$n|"; continue; }
+    g="git -c safe.directory=* -C $best"
+    # Ce que le depot ignore se regenere (sessions de test, builds) : hors compte.
+    $g check-ignore --no-index --stdin < "$tmp/fichiers" > "$tmp/ignores" 2>/dev/null
+    grep -vxFf "$tmp/ignores" "$tmp/fichiers" > "$tmp/a-verifier" 2>/dev/null || : > "$tmp/a-verifier"
+    known="$tmp/connus.$(printf '%s' "$best" | md5sum | cut -c1-12)"
+    [ -f "$known" ] || $g rev-list --all --objects 2>/dev/null | cut -d' ' -f1 | sort -u > "$known"
+    sed "s|^|$d/|" "$tmp/a-verifier" | $g hash-object --no-filters --stdin-paths > "$tmp/empreintes" 2>/dev/null
+    if [ ! -s "$known" ] || [ "$(wc -l < "$tmp/empreintes")" != "$(wc -l < "$tmp/a-verifier")" ]; then
+      echo "illisible|$d|$best|$t|0|"; continue      # un nom de fichier exotique ou un depot vide : on ne conclut pas
+    fi
+    liste=$(paste -d' ' "$tmp/empreintes" "$tmp/a-verifier" | awk 'NR==FNR {k[$1]; next} !($1 in k) {sub(/^[^ ]+ /, ""); print}' "$known" -)
+    n=$(printf '%s' "$liste" | grep -c .)
+    if [ "$n" = 0 ]; then echo "jetable|$d|$best|$t|0|"
+    else echo "unique|$d|$best|$t|$n|$(printf '%s\n' "$liste" | head -3 | tr '\n' ' ')"; fi
+  done < "$tmp/cands"
+  rm -rf "$tmp"
+}
+
 # Inventaire : ce qui occupe le disque et que le nettoyage laisse, avec la raison.
 # Ne retire rien. Nee de la panne qui l'a fait ecrire (2026-12) : un disque a 92 %
 # pendant deux jours, une alerte par heure disant "0 Mo liberes", et la place
@@ -356,6 +454,13 @@ inventaire() {
       else u="$m fichier(s) modifie(s), $n commit(s) non pousse(s) : a sauver avant tout retrait"; fi
       echo "    copie de depot $d : ${t} Mo, $u"
     done
+  done
+  copies_depots | while IFS='|' read -r s d r t n f; do
+    case "$s" in
+      jetable) echo "    copie abandonnee de depot $d : ${t} Mo, chaque fichier est dans l'historique de $r$([ "$COPIES_DEPOTS" = 1 ] && echo ', retiree le dimanche' || echo ' (COPIES_DEPOTS=1 pour la retirer)')" ;;
+      aveugle) echo "    copies de depots non examinees : $d" ;;
+      unique)  echo "    copie de depot gardee $d : ${t} Mo, $n fichier(s) introuvable(s) dans l'historique de $r : $f" ;;
+    esac
   done
   for r in $(liste_releases); do
     n=$(find "$r" -mindepth 1 -maxdepth 1 -type d | wc -l)
@@ -856,6 +961,21 @@ for r in $(liste_releases); do
   done
 done
 
+# 15. Copies abandonnees d'un depot (hebdomadaire). Voir copies_depots : chaque
+#     fichier est dans l'historique git, rien ne la sert, rien n'y a bouge.
+if [ "$HEBDO" = 1 ] && [ "$COPIES_DEPOTS" = 1 ]; then
+  while IFS='|' read -r s d r t n f; do
+    case "$s" in
+      jetable)
+        if [ ! -w "$(dirname "$d")" ]; then root_requis "copie abandonnee $d"; continue; fi
+        echo "  copie abandonnee de depot retiree : $d (${t} Mo), chaque fichier est dans l'historique de $r"
+        faire rm -rf -- "$d" ;;
+      aveugle) echo "  copies de depots non examinees : $d" ;;
+      unique) echo "  copie de depot gardee : $d (${t} Mo), $n fichier(s) introuvable(s) dans l'historique de $r : $f" ;;
+    esac
+  done < <(copies_depots)
+fi
+
 APRES=$(usage)
 GAGNE_MO=$(( ( $(libre_ko) - AVANT_KO ) / 1024 ))
 echo "  fin : disque ${AVANT}% -> ${APRES}% libre=$(libre) (${GAGNE_MO} Mo liberes)"
@@ -868,7 +988,7 @@ if [ "$APRES" -ge "$SEUIL_ALERTE" ]; then
   f="$ETATD/inventaire-le"
   if [ ! -f "$f" ] || [ -n "$(find "$f" -mmin +$((INVENTAIRE_HEURES * 60)) 2>/dev/null)" ]; then
     inv=$(inventaire); printf '%s\n' "$inv"; touch "$f"
-    resume=$(printf '%s\n' "$inv" | grep -E "serveur d'IDE|copie de depot|cache de |versions publiees|copie de build|pm2 " | sort -t: -k2 -rn | head -8)
+    resume=$(printf '%s\n' "$inv" | grep -E "serveur d'IDE|copie de depot|copie abandonnee|cache de |versions publiees|copie de build|pm2 " | sort -t: -k2 -rn | head -8)
     PROBLEMES="${PROBLEMES}- ce qui remplit le disque, hors de portee du nettoyage :"$'\n'"${resume:-    (voir l inventaire du journal)}"$'\n'
   fi
   PROBLEMES="- disque encore a ${APRES}% apres nettoyage ($MODE)"$'\n'"$PROBLEMES"

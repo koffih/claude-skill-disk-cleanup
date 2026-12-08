@@ -102,3 +102,10 @@ DOCKER_IMAGES_TOUTES=1
 # INVENTAIRE_HEURES=24
 # INVENTAIRE_SEUIL_MO=100
 # ALERTE_REPETER_HEURES=24
+
+# Copies abandonnees d'un depot (essai-*, copies de session) : retirees le dimanche
+# seulement si chaque fichier est dans l'historique git du depot, rien de modifie
+# depuis 7 jours, aucun processus dedans, aucune configuration qui les nomme.
+# 0 = seulement citees par l'inventaire.
+# COPIES_DEPOTS=1
+# COPIES_JOURS=7

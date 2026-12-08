@@ -1,7 +1,9 @@
 #!/bin/bash
 # Banc d'essai du nettoyage, a lancer dans un conteneur JETABLE, jamais sur un serveur :
 #
-#   docker run --rm -v <reference>:/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh
+#   docker run --rm --cap-add SYS_PTRACE -v <reference>:/ref:ro ubuntu:24.04 bash /ref/banc-essai.sh
+#   (SYS_PTRACE : root la possede sur un vrai serveur. Sans elle, le banc verifie
+#   qu'aucune copie de depot n'est retiree.)
 #   (non-regression root : monter aussi l'ancienne version, -v <ancien.sh>:/banc/ancien.sh:ro)
 #
 # Pose un compte dev, des caches dont une entree est utilisee par un processus vivant,
@@ -174,5 +176,47 @@ disparu $P/cache/m/p/1.0; existe $P/cache/m/p/1.5; existe $P/cache/m/p/2.0; exis
 disparu /opt/app/.next-20261101; existe /opt/app/.next-dev-preview
 n=$(grep -c '^----$' /tmp/alertes.txt 2>/dev/null); [ "$n" = 1 ] && ok "deux passages, une seule alerte" || ko "$n alertes pour deux passages identiques"
 grep -q "hors de portee du nettoyage" /tmp/alertes.txt && ok "l'alerte dit ce qui remplit le disque" || ko "alerte sans inventaire"
+
+# Root sans CAP_SYS_PTRACE (conteneur lance sans --cap-add SYS_PTRACE) : il ne voit
+# pas le dossier courant des processus des autres comptes, donc aucune copie ne part.
+PTRACE=0; [ $(( 0x$(awk '/^CapEff/ {print $2}' /proc/self/status) >> 19 & 1 )) = 1 ] && PTRACE=1
+# Copies abandonnees d'un depot : un depot git, et des copies sans git qui le
+# reprennent (ancienne version, node_modules, graphify-out, session de test ignoree).
+D=/home/dev/depot; mkdir -p $D/src
+( cd $D && git init -q && git config user.email banc@exemple && git config user.name banc
+  echo '{"name":"x"}' > package.json; printf 'tests/.auth/\n' > .gitignore; echo v1 > src/a.ts; echo lisez > README.md
+  git add -A && git commit -qm un && echo v2 > src/a.ts && git commit -qam deux )
+copie() { mkdir -p $1/src $1/node_modules/lib $1/graphify-out $1/tests/.auth
+  cp $D/package.json $D/.gitignore $D/README.md $1/; echo v1 > $1/src/a.ts
+  head -c 2000000 /dev/urandom > $1/node_modules/lib/gros; head -c 1000000 /dev/urandom > $1/graphify-out/g.json
+  echo session > $1/tests/.auth/admin.json; }
+for c in ancien mutant recent occupe servi; do copie /home/dev/essai-$c; done
+copie /home/dev/.local/share/outil-cache
+echo 'version mutee' > /home/dev/essai-mutant/src/a.ts
+mkdir -p /etc/nginx/sites-enabled; echo 'root /home/dev/essai-servi/public;' > /etc/nginx/sites-enabled/banc
+chown -R dev: $D /home/dev/essai-* /home/dev/.local
+for c in essai-ancien essai-mutant essai-occupe essai-servi .local/share/outil-cache; do find /home/dev/$c -exec touch -h -d '10 days ago' {} +; done
+su dev -c "cd /home/dev/essai-occupe && setsid sleep 600 >/dev/null 2>&1 &"; sleep 1
+printf 'COPIES_MIN_MO=1\n' > /tmp/conf-copies.conf
+NETTOYAGE_CONF=/tmp/conf-copies.conf bash /ref/nettoyage-disque.sh complet
+[ -d /home/dev/essai-ancien ] && ok "copie intacte apres le passage de nuit" || ko "copie retiree par le passage de nuit"
+NETTOYAGE_CONF=/tmp/conf-copies.conf bash /ref/nettoyage-disque.sh inventaire > /tmp/inv-copies.txt 2>&1
+if [ "$PTRACE" = 1 ]; then
+  grep -q "copie de depot gardee /home/dev/essai-mutant .*1 fichier(s) introuvable(s).*src/a.ts" /tmp/inv-copies.txt && ok "copie gardee citee avec son fichier unique" || { ko "copie gardee non citee"; grep -i copie /tmp/inv-copies.txt; }
+fi
+NETTOYAGE_CONF=/tmp/conf-copies.conf bash /ref/nettoyage-disque.sh hebdomadaire
+grep -E "copie (abandonnee|de depot)" /var/log/nettoyage-disque.log | tail -4 | sed 's/^/    /'
+if [ "$PTRACE" = 1 ]; then disparu /home/dev/essai-ancien
+else
+  existe /home/dev/essai-ancien
+  grep -q "copies de depots non examinees" /var/log/nettoyage-disque.log && ok "sans ptrace : aucune copie retiree" || ko "sans ptrace : rien d'annonce"
+fi
+existe /home/dev/essai-mutant
+existe /home/dev/essai-recent
+existe /home/dev/essai-occupe
+existe /home/dev/essai-servi
+existe /home/dev/depot/src/a.ts
+existe /home/dev/.local/share/outil-cache/src/a.ts
+grep -q "outil-cache" /tmp/inv-copies.txt && ko "dossier cache examine comme une copie" || ok "dossier cache ignore"
 echo "=== $echc echec(s)"
 exit $((echc > 0))

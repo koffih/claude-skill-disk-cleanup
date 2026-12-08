@@ -56,6 +56,7 @@ ROLLBACK build, 2.8 GB) and treating it every night.
 | Postgres WAL held by a replication slot | up to `max_slot_wal_keep_size` (4 GB in the Supabase image) | lower the cap; NEVER delete `pg_wal` by hand |
 | Next.js caches (optimized images, webpack) | 0.7 to 1.1 GB | images by age, webpack weekly; NEVER `.next/cache/fetch-cache` |
 | Nested Next.js cache copy (`.next/cache/cache/cache/...`) left by a deploy script that runs `cp -r .next/cache new/cache` onto a target that already exists (typically after a refused `cp -al` on files owned by another account) | 12 GB | always removed, searched even outside `NEXT_DOSSIERS`, and raised as an alert: the deploy script is the real fault |
+| Abandoned copies of a repo left by test or agent sessions (`essai-pdf`, `essai-logo`... ten of them, mostly `graphify-out`) | 11 GB | weekly, removed only when every file is found in the repo's git history, nothing moved for 7 days, no process inside and no config naming it; a copy with one unknown file (a mutant, a patch never committed) is kept and named. Root without `CAP_SYS_PTRACE` cannot see other accounts' working folders, so then nothing is removed |
 
 ## Traps already paid
 
